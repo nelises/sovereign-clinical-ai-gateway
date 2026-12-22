@@ -1,5 +1,6 @@
 """Application configuration with zero-egress sovereign mode enforcement."""
 
+from typing import Literal
 from urllib.parse import urlparse
 
 from pydantic import field_validator
@@ -20,8 +21,14 @@ class Settings(BaseSettings):
     # Zero-trust policy: prevents accidental outbound calls to third-party LLM APIs
     strict_sovereign_mode: bool = True
 
-    # Phase 1 stateful backends (unused until Phase 1 is enabled)
+    # Phase 1 stateful retrieval & local embeddings
     database_url: str = "postgresql://clinical:clinical_dev_only@localhost:5432/clinical_rag"
+    retrieval_backend: Literal["auto", "postgres", "memory"] = "auto"
+    embedding_provider: Literal["auto", "fastembed", "hash"] = "auto"
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    retrieval_top_k: int = 2
+
+    # Phase 1 self-hosted vLLM endpoint
     vllm_base_url: str = "http://localhost:8001/v1"
     vllm_model: str = "Qwen/Qwen2.5-7B-Instruct-AWQ"
 

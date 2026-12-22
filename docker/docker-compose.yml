@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-clinical_dev_only}
       POSTGRES_DB: ${POSTGRES_DB:-clinical_rag}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
       - pgvector_data:/var/lib/postgresql/data
     healthcheck:
@@ -25,6 +25,8 @@ services:
     container_name: clinical-safety-gateway
     environment:
       STRICT_SOVEREIGN_MODE: "true"
+      RETRIEVAL_BACKEND: "postgres"
+      EMBEDDING_PROVIDER: "auto"
       DATABASE_URL: postgresql://${POSTGRES_USER:-clinical}:${POSTGRES_PASSWORD:-clinical_dev_only}@postgres:5432/${POSTGRES_DB:-clinical_rag}
       VLLM_BASE_URL: http://vllm:8001/v1
       VLLM_MODEL: ${VLLM_MODEL:-Qwen/Qwen2.5-7B-Instruct-AWQ}

@@ -27,6 +27,16 @@ class GuardrailDecision(BaseModel):
     sanitized_text: str
 
 
+class RetrievalEvidence(BaseModel):
+    """Auditable hybrid retrieval provenance returned alongside every clinical triage response."""
+
+    protocol_id: str
+    title: str
+    rrf_score: float
+    dense_rank: int | None = None
+    lexical_rank: int | None = None
+
+
 class TriageRequest(BaseModel):
     """Incoming clinical triage request (synthetic data only)."""
 
@@ -45,8 +55,11 @@ class TriageResponse(BaseModel):
     acuity_estimate: TriageAcuity | None = None
     summary: str
     citations: list[str] = Field(default_factory=list)
+    retrieval_evidence: list[RetrievalEvidence] = Field(default_factory=list)
     safety_audit: GuardrailDecision
-    execution_backend: str = "phase0-deterministic-stub"
+    execution_backend: str = "hybrid-rag-deterministic-fallback"
+    retrieval_backend: str = "memory"
+    latency_ms: float = 0.0
 
 
 class SyntheticEHRRecord(BaseModel):

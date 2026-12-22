@@ -1,4 +1,4 @@
-.PHONY: install lint format test synth-data run up down
+.PHONY: install lint format test synth-data ingest run up down
 
 PYTHON := .venv/bin/python
 PIP := .venv/bin/pip
@@ -22,6 +22,9 @@ test:
 
 synth-data:
 	$(PYTHON) scripts/generate_synthetic_data.py
+
+ingest:
+	$(PYTHON) scripts/ingest_protocols.py
 
 run:
 	$(UVICORN) clinical_gateway.api.main:app --reload --host 0.0.0.0 --port 8000
