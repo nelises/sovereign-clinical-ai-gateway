@@ -60,6 +60,8 @@ class TriageResponse(BaseModel):
     execution_backend: str = "hybrid-rag-deterministic-fallback"
     retrieval_backend: str = "memory"
     latency_ms: float = 0.0
+    total_tokens: int | None = None
+    tokens_per_sec: float | None = None
 
 
 class SyntheticEHRRecord(BaseModel):

@@ -153,4 +153,6 @@ def triage_patient_note(payload: TriageRequest) -> TriageResponse:
         execution_backend=synthesis.execution_backend,
         retrieval_backend=backend_name,
         latency_ms=elapsed_ms,
+        total_tokens=synthesis.total_tokens,
+        tokens_per_sec=synthesis.tokens_per_sec,
     )

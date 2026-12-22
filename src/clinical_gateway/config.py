@@ -28,9 +28,9 @@ class Settings(BaseSettings):
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     retrieval_top_k: int = 2
 
-    # Phase 1 self-hosted vLLM endpoint
+    # Phase 1 self-hosted vLLM endpoint (Turing sm_75 / 8 GiB VRAM default)
     vllm_base_url: str = "http://localhost:8001/v1"
-    vllm_model: str = "Qwen/Qwen2.5-7B-Instruct-AWQ"
+    vllm_model: str = "Qwen/Qwen2.5-3B-Instruct-AWQ"
 
     # Safety thresholds
     block_on_prompt_injection: bool = True

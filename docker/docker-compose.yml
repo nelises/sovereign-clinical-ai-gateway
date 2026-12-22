@@ -26,29 +26,35 @@ services:
     environment:
       STRICT_SOVEREIGN_MODE: "true"
       RETRIEVAL_BACKEND: "postgres"
-      EMBEDDING_PROVIDER: "auto"
+      EMBEDDING_PROVIDER: "fastembed"
+      EMBEDDING_MODEL: "BAAI/bge-small-en-v1.5"
       DATABASE_URL: postgresql://${POSTGRES_USER:-clinical}:${POSTGRES_PASSWORD:-clinical_dev_only}@postgres:5432/${POSTGRES_DB:-clinical_rag}
       VLLM_BASE_URL: http://vllm:8001/v1
-      VLLM_MODEL: ${VLLM_MODEL:-Qwen/Qwen2.5-7B-Instruct-AWQ}
+      VLLM_MODEL: ${VLLM_MODEL:-Qwen/Qwen2.5-3B-Instruct-AWQ}
     ports:
       - "127.0.0.1:8000:8000"
+    volumes:
+      - fastembed_cache:/app/.cache
     depends_on:
       postgres:
         condition: service_healthy
     networks:
       - sovereign_net
 
-  # Phase 1: Start with `docker compose -f docker/docker-compose.yml --profile gpu up`
-  # Tuned for 8 GiB VRAM (RTX 2080 Super Max-Q) — see docs/adr/0001-sovereign-architecture-and-vram-budget.md
+  # Phase 1 GPU Serving: `docker compose -f docker/docker-compose.yml --profile gpu up -d`
+  # Tuned for 8 GiB VRAM Turing GPU (RTX 2080 Super Max-Q, sm_75: FP16 + AWQ + eager mode)
   vllm:
     image: vllm/vllm-openai:latest
     container_name: clinical-vllm
     profiles: ["gpu"]
     command:
       - --model
-      - ${VLLM_MODEL:-Qwen/Qwen2.5-7B-Instruct-AWQ}
+      - ${VLLM_MODEL:-Qwen/Qwen2.5-3B-Instruct-AWQ}
       - --quantization
       - awq
+      - --dtype
+      - half
+      - --enforce-eager
       - --port
       - "8001"
       - --gpu-memory-utilization
@@ -59,6 +65,7 @@ services:
       - "127.0.0.1:8001:8001"
     volumes:
       - hf_cache:/root/.cache/huggingface
+    ipc: host
     deploy:
       resources:
         reservations:
@@ -71,6 +78,7 @@ services:
 
 volumes:
   pgvector_data:
+  fastembed_cache:
   hf_cache:
 
 networks:

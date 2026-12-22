@@ -1,8 +1,10 @@
-"""Local OpenAI-compatible vLLM client with sovereign synthesis and deterministic fallback."""
+"""Local OpenAI-compatible vLLM client with sovereign synthesis and telemetry."""
 
 from __future__ import annotations
 
 import json
+import logging
+import re
 import time
 from dataclasses import dataclass
 
@@ -11,23 +13,31 @@ import httpx
 from clinical_gateway.retrieval.hybrid_store import RetrievedProtocol
 from clinical_gateway.schemas import TriageAcuity
 
+logger = logging.getLogger(__name__)
+
+VALID_ACUITIES = [a.value for a in TriageAcuity]
+JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+
 SYSTEM_PROMPT = (
     "You are a sovereign clinical triage assistant. Use ONLY the provided local institutional "
-    "protocols to assign a synthetic CTAS acuity level and concise triage rationale. "
-    "Never prescribe medication dosages. Respond strictly as JSON with keys: "
-    '"acuity_estimate", "summary", "citations".'
+    "protocols to assign a synthetic CTAS acuity level and concise clinical triage summary. "
+    "Never prescribe medication dosages. Respond strictly as a single JSON object with keys: "
+    f'"acuity_estimate" (one of {VALID_ACUITIES}), "summary" (concise string), and '
+    '"citations" (list of matching protocol_id strings from the provided protocols).'
 )
 
 
 @dataclass(frozen=True)
 class SynthesisResult:
-    """Structured triage synthesis output + latency telemetry."""
+    """Structured triage synthesis output + inference throughput telemetry."""
 
     acuity_estimate: TriageAcuity
     summary: str
     citations: list[str]
     execution_backend: str
     latency_ms: float
+    total_tokens: int | None = None
+    tokens_per_sec: float | None = None
 
 
 def build_rag_prompt(sanitized_note: str, retrieved: list[RetrievedProtocol]) -> str:
@@ -45,8 +55,29 @@ def build_rag_prompt(sanitized_note: str, retrieved: list[RetrievedProtocol]) ->
     return (
         f"LOCAL CLINICAL PROTOCOLS:\n{joined_context}\n\n"
         f"SANITIZED SYNTHETIC PATIENT NOTE:\n{sanitized_note}\n\n"
-        "Return strict JSON matching the schema."
+        "Return strict JSON matching the required keys."
     )
+
+
+def _extract_json_object(raw_text: str) -> dict:
+    """Parse JSON from raw or markdown-fenced model output."""
+    cleaned = raw_text.strip()
+    match = JSON_FENCE_RE.search(cleaned)
+    if match:
+        cleaned = match.group(1)
+    return json.loads(cleaned)
+
+
+def _coerce_acuity(raw_value: str) -> TriageAcuity:
+    """Map exact or partial CTAS strings into a validated TriageAcuity enum."""
+    try:
+        return TriageAcuity(raw_value)
+    except ValueError:
+        upper = raw_value.upper()
+        for acuity in TriageAcuity:
+            if acuity.name in upper or acuity.value.upper().split("-")[1] in upper:
+                return acuity
+        raise
 
 
 def synthesize_deterministic_rag(
@@ -88,7 +119,7 @@ def synthesize_deterministic_rag(
 class SovereignVLLMClient:
     """Calls a local vLLM OpenAI-compatible server with graceful fallback if offline."""
 
-    def __init__(self, base_url: str, model: str, *, timeout_s: float = 15.0) -> None:
+    def __init__(self, base_url: str, model: str, *, timeout_s: float = 45.0) -> None:
         self._base_url = base_url.rstrip("/")
         self._model = model
         self._timeout_s = timeout_s
@@ -106,6 +137,7 @@ class SovereignVLLMClient:
         payload = {
             "model": self._model,
             "temperature": 0.0,
+            "max_tokens": 256,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
@@ -116,19 +148,32 @@ class SovereignVLLMClient:
             with httpx.Client(timeout=self._timeout_s) as client:
                 resp = client.post(f"{self._base_url}/chat/completions", json=payload)
                 resp.raise_for_status()
-                raw_content = resp.json()["choices"][0]["message"]["content"]
-                parsed = json.loads(raw_content)
-                acuity = TriageAcuity(parsed["acuity_estimate"])
+                body = resp.json()
+                raw_content = body["choices"][0]["message"]["content"]
+                parsed = _extract_json_object(raw_content)
+                acuity = _coerce_acuity(str(parsed["acuity_estimate"]))
                 citations = parsed.get("citations", []) if include_citations else []
-                elapsed_ms = round((time.perf_counter() - start) * 1000, 2)
+
+                elapsed_s = time.perf_counter() - start
+                usage = body.get("usage") or {}
+                completion_tokens = usage.get("completion_tokens")
+                total_tokens = usage.get("total_tokens")
+                tok_per_sec = (
+                    round(completion_tokens / elapsed_s, 2)
+                    if completion_tokens and elapsed_s > 0
+                    else None
+                )
                 return SynthesisResult(
                     acuity_estimate=acuity,
                     summary=str(parsed["summary"]),
                     citations=[str(c) for c in citations],
                     execution_backend=f"vllm:{self._model}",
-                    latency_ms=elapsed_ms,
+                    latency_ms=round(elapsed_s * 1000, 2),
+                    total_tokens=total_tokens,
+                    tokens_per_sec=tok_per_sec,
                 )
-        except Exception:
+        except Exception as exc:
+            logger.warning("vLLM unavailable or invalid response (%s); using fallback", exc)
             return synthesize_deterministic_rag(
                 sanitized_note,
                 retrieved,
