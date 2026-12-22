@@ -1,0 +1,48 @@
+"""Application configuration with zero-egress sovereign mode enforcement."""
+
+from urllib.parse import urlparse
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "vllm", "postgres", "langfuse"}
+
+
+class Settings(BaseSettings):
+    """Runtime settings loaded from environment variables or .env."""
+
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    app_name: str = "Sovereign Clinical AI Safety & MLOps Gateway"
+    app_env: str = "development"
+    log_level: str = "INFO"
+
+    # Zero-trust policy: prevents accidental outbound calls to third-party LLM APIs
+    strict_sovereign_mode: bool = True
+
+    # Phase 1 stateful backends (unused until Phase 1 is enabled)
+    database_url: str = "postgresql://clinical:clinical_dev_only@localhost:5432/clinical_rag"
+    vllm_base_url: str = "http://localhost:8001/v1"
+    vllm_model: str = "Qwen/Qwen2.5-7B-Instruct-AWQ"
+
+    # Safety thresholds
+    block_on_prompt_injection: bool = True
+    redact_pii_before_inference: bool = True
+
+    @field_validator("vllm_base_url")
+    @classmethod
+    def validate_sovereign_endpoint(cls, value: str, info) -> str:
+        """Ensure inference endpoints stay inside private/local boundaries in sovereign mode."""
+        strict = info.data.get("strict_sovereign_mode", True)
+        parsed = urlparse(value)
+        if strict and parsed.hostname not in LOCAL_HOSTS:
+            raise ValueError(
+                f"External inference host '{parsed.hostname}' is blocked when "
+                "STRICT_SOVEREIGN_MODE=true."
+            )
+        return value
+
+
+def get_settings() -> Settings:
+    """Return a validated Settings instance."""
+    return Settings()

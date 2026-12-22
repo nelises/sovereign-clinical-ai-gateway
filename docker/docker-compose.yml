@@ -1,0 +1,76 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: clinical-pgvector
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-clinical}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-clinical_dev_only}
+      POSTGRES_DB: ${POSTGRES_DB:-clinical_rag}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgvector_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-clinical} -d ${POSTGRES_DB:-clinical_rag}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - sovereign_net
+
+  gateway:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: clinical-safety-gateway
+    environment:
+      STRICT_SOVEREIGN_MODE: "true"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-clinical}:${POSTGRES_PASSWORD:-clinical_dev_only}@postgres:5432/${POSTGRES_DB:-clinical_rag}
+      VLLM_BASE_URL: http://vllm:8001/v1
+      VLLM_MODEL: ${VLLM_MODEL:-Qwen/Qwen2.5-7B-Instruct-AWQ}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - sovereign_net
+
+  # Phase 1: Start with `docker compose -f docker/docker-compose.yml --profile gpu up`
+  # Tuned for 8 GiB VRAM (RTX 2080 Super Max-Q) — see docs/adr/0001-sovereign-architecture-and-vram-budget.md
+  vllm:
+    image: vllm/vllm-openai:latest
+    container_name: clinical-vllm
+    profiles: ["gpu"]
+    command:
+      - --model
+      - ${VLLM_MODEL:-Qwen/Qwen2.5-7B-Instruct-AWQ}
+      - --quantization
+      - awq
+      - --port
+      - "8001"
+      - --gpu-memory-utilization
+      - "0.85"
+      - --max-model-len
+      - "4096"
+    ports:
+      - "127.0.0.1:8001:8001"
+    volumes:
+      - hf_cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    networks:
+      - sovereign_net
+
+volumes:
+  pgvector_data:
+  hf_cache:
+
+networks:
+  sovereign_net:
+    driver: bridge

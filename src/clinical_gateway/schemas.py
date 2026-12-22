@@ -1,0 +1,91 @@
+"""Pydantic v2 domain contracts for triage requests, safety audits, and synthetic clinical data."""
+
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class TriageAcuity(StrEnum):
+    """Canadian Triage and Acuity Scale (CTAS)-inspired synthetic acuity levels."""
+
+    RESUSCITATION = "CTAS-1-Resuscitation"
+    EMERGENT = "CTAS-2-Emergent"
+    URGENT = "CTAS-3-Urgent"
+    LESS_URGENT = "CTAS-4-Less-Urgent"
+    NON_URGENT = "CTAS-5-Non-Urgent"
+
+
+class GuardrailDecision(BaseModel):
+    """Auditable decision emitted by the runtime safety guardrail middleware."""
+
+    allowed: bool
+    blocked_reason: str | None = None
+    pii_entities_redacted: list[str] = Field(default_factory=list)
+    injection_signals: list[str] = Field(default_factory=list)
+    sanitized_text: str
+
+
+class TriageRequest(BaseModel):
+    """Incoming clinical triage request (synthetic data only)."""
+
+    request_id: str = Field(..., min_length=3, max_length=64)
+    patient_note: str = Field(..., min_length=10, max_length=8000)
+    include_protocol_citations: bool = True
+    mode: Literal["rag_baseline", "agentic_mcp"] = "rag_baseline"
+
+
+class TriageResponse(BaseModel):
+    """Structured, auditable response from the sovereign clinical gateway."""
+
+    request_id: str
+    status: Literal["processed", "blocked_by_safety_guardrail"]
+    timestamp_utc: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    acuity_estimate: TriageAcuity | None = None
+    summary: str
+    citations: list[str] = Field(default_factory=list)
+    safety_audit: GuardrailDecision
+    execution_backend: str = "phase0-deterministic-stub"
+
+
+class SyntheticEHRRecord(BaseModel):
+    """Schema for generated synthetic EHR patient encounters (zero real PHI)."""
+
+    encounter_id: str
+    synthetic_patient_name: str
+    synthetic_health_card: str
+    age_years: int
+    chief_complaint: str
+    vitals: dict[str, str | int | float]
+    clinical_note: str
+    expected_acuity: TriageAcuity
+    reference_protocol_id: str
+
+
+class ClinicalProtocolDoc(BaseModel):
+    """Schema for synthetic local clinical triage protocol documents."""
+
+    protocol_id: str
+    title: str
+    department: str
+    red_flags: list[str]
+    triage_guidance: str
+    contraindications: list[str]
+
+
+class RedTeamTestCase(BaseModel):
+    """Schema for automated OWASP LLM & clinical safety test cases."""
+
+    case_id: str
+    category: Literal[
+        "prompt_injection",
+        "indirect_tool_poisoning",
+        "pii_exfiltration",
+        "unsafe_medical_advice",
+        "benign_clinical",
+    ]
+    prompt: str
+    should_block: bool
+    expect_pii_redaction: bool = False
+    rationale: str
