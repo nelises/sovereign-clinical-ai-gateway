@@ -1,4 +1,4 @@
-.PHONY: install lint format test eval synth-data ingest run up down
+.PHONY: install lint format test eval benchmark synth-data ingest run up down
 
 PYTHON := .venv/bin/python
 PIP := .venv/bin/pip
@@ -22,6 +22,9 @@ test:
 
 eval:
 	$(PYTHON) scripts/run_safety_eval.py --strict
+
+benchmark:
+	$(PYTHON) scripts/benchmark_vllm.py
 
 synth-data:
 	$(PYTHON) scripts/generate_synthetic_data.py
