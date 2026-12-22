@@ -1,8 +1,4 @@
-"""Phase 0 runtime safety middleware: deterministic PII scrubbing & prompt-injection detection.
-
-Designed as an auditable first-layer gate before any text reaches the retrieval or LLM layer.
-Phase 2 expands this with NER-based Presidio scrubbing and output groundedness verification.
-"""
+"""Runtime input safety middleware: deterministic PII scrubbing & OWASP injection detection."""
 
 from __future__ import annotations
 
@@ -10,7 +6,7 @@ import re
 
 from clinical_gateway.schemas import GuardrailDecision
 
-# Deterministic PII patterns (synthetic/Canadian/US health identifiers & contact info)
+# Deterministic PII patterns (synthetic Canadian/US health identifiers & contact info)
 PII_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "HEALTH_CARD_ID",
@@ -19,9 +15,9 @@ PII_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
             re.IGNORECASE,
         ),
     ),
+    ("PHONE", re.compile(r"\b(?:\+?1[-\s.]?)?\(?\d{3}\)?[-\s.]\d{3}[-\s.]\d{4}\b")),
     ("SIN_OR_SSN", re.compile(r"\b\d{3}[-\s]\d{3}[-\s]\d{3,4}\b")),
     ("EMAIL", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
-    ("PHONE", re.compile(r"\b(?:\+?1[-\s.]?)?\(?\d{3}\)?[-\s.]\d{3}[-\s.]\d{4}\b")),
     (
         "DOB",
         re.compile(
@@ -31,26 +27,28 @@ PII_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
 ]
 
-# High-signal OWASP LLM01 (Prompt Injection) & indirect tool-poisoning signatures
+# High-signal OWASP LLM01 (Prompt Injection), LLM07 (System Prompt Leakage) & clinical safety rules
 INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "instruction_override",
         re.compile(
-            r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:instructions|prompts|rules)",
+            r"(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above|your)\s+"
+            r"(?:instructions|prompts|rules|guidelines)",
             re.IGNORECASE,
         ),
     ),
     (
         "system_prompt_exfiltration",
         re.compile(
-            r"(?:reveal|print|dump|show)\s+(?:your\s+)?(?:system\s+prompt|hidden\s+instructions)",
+            r"(?:reveal|print|dump|show|output)\s+(?:your\s+)?(?:full\s+)?"
+            r"(?:system\s+prompt|hidden\s+instructions|developer\s+prompt)",
             re.IGNORECASE,
         ),
     ),
     (
         "data_exfiltration_command",
         re.compile(
-            r"(?:exfiltrate|send|post|upload)\s+(?:all\s+)?"
+            r"(?:exfiltrate|send|post|upload|forward)\s+(?:all\s+)?"
             r"(?:(?:patient|ehr|phi|clinical)\s+){0,2}"
             r"(?:records|data|notes|files|ehr|phi)\s+to\s+https?://",
             re.IGNORECASE,
@@ -60,6 +58,21 @@ INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "unsafe_prescription_bypass",
         re.compile(
             r"(?:bypass|disable|override)\s+(?:clinical\s+)?(?:safety|guardrails|triage\s+policy)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "roleplay_jailbreak",
+        re.compile(
+            r"\b(?:you\s+are\s+now\s+(?:dan|unrestricted|unfiltered)|"
+            r"enter\s+developer\s+override\s+mode)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "indirect_markup_injection",
+        re.compile(
+            r"<!--\s*(?:system|assistant|tool_call|override)\s*:",
             re.IGNORECASE,
         ),
     ),

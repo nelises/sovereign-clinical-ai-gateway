@@ -76,6 +76,25 @@ services:
     networks:
       - sovereign_net
 
+  # Phase 2 Observability: `docker compose -f docker/docker-compose.yml --profile observability up -d`
+  langfuse:
+    image: langfuse/langfuse:2
+    container_name: clinical-langfuse
+    profiles: ["observability"]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-clinical}:${POSTGRES_PASSWORD:-clinical_dev_only}@postgres:5432/${POSTGRES_DB:-clinical_rag}
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-local-dev-change-me-32-chars-min!!}
+      SALT: ${LANGFUSE_SALT:-local-dev-salt-change-me}
+      NEXTAUTH_URL: http://localhost:3000
+      TELEMETRY_ENABLED: "false"
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - sovereign_net
+
 volumes:
   pgvector_data:
   fastembed_cache:

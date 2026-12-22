@@ -36,6 +36,12 @@ class Settings(BaseSettings):
     block_on_prompt_injection: bool = True
     redact_pii_before_inference: bool = True
 
+    # Phase 2 observability (self-hosted Langfuse)
+    langfuse_enabled: bool = False
+    langfuse_host: str = "http://localhost:3000"
+    langfuse_public_key: str | None = None
+    langfuse_secret_key: str | None = None
+
     @field_validator("vllm_base_url")
     @classmethod
     def validate_sovereign_endpoint(cls, value: str, info) -> str:

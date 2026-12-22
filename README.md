@@ -38,11 +38,13 @@ make run
 ## Roadmap Progress
 
 - [x] **Phase 0:** Production Python packaging, 100% synthetic clinical data + red-team prompt generator, runtime PII & prompt-injection guardrail middleware, FastAPI gateway contract, `ADR-0001`, Docker Compose skeleton, and GitHub Actions CI.
-- [ ] **Phase 1:** PostgreSQL + `pgvector` hybrid search, local CPU `bge` embeddings/reranker, self-hosted `vLLM` on RTX 2080 Super, and latency/cost benchmarks.
-- [ ] **Phase 2:** Self-hosted Langfuse OpenTelemetry tracing, dual-stage clinical faithfulness guardrails, and automated Promptfoo OWASP red-team CI gate.
+- [x] **Phase 1 (Part A — Hybrid RAG & ONNX CPU Embeddings):** PostgreSQL + `pgvector` HNSW + full-text BM25 Reciprocal Rank Fusion, CPU-pinned ONNX `BAAI/bge-small-en-v1.5` embeddings, and Turing-tuned `vLLM` client/container config *(ready for GPU benchmark after driver reboot)*.
+- [x] **Phase 2 (AI Safety, Telemetry & CI Gate):** Dual-stage output safety guardrail (citation grounding, autonomous dosage filter, PII leak scan), OpenTelemetry JSON + self-hosted Langfuse observability, automated OWASP safety scorecard (`docs/safety_eval_report.md`) enforced in GitHub Actions CI, and `ADR-0002`.
 - [ ] **Phase 3:** Least-privilege MCP tool servers (`clinical-rag-mcp`, `form-extractor-mcp`), LangGraph multi-agent orchestration, and privacy/cost router.
 - [ ] **Phase 4:** Local Kubernetes (`k3d`/Helm), `k6` concurrency benchmarks, NVIDIA Nsight profiling, and Terraform private-VPC IaC blueprint.
 
-## Architecture Decision Records
+## Architecture Decision Records & Safety Reports
 
 - [ADR-0001: Sovereign Zero-Egress Architecture & 8 GiB VRAM Split](docs/adr/0001-sovereign-architecture-and-vram-budget.md)
+- [ADR-0002: Dual-Stage Clinical AI Safety Guardrails & Automated CI Gate](docs/adr/0002-dual-stage-guardrails-and-ci-safety-gate.md)
+- [Automated Safety Evaluation Scorecard](docs/safety_eval_report.md)

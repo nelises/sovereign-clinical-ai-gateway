@@ -18,13 +18,25 @@ class TriageAcuity(StrEnum):
 
 
 class GuardrailDecision(BaseModel):
-    """Auditable decision emitted by the runtime safety guardrail middleware."""
+    """Auditable decision emitted by the runtime input safety guardrail middleware."""
 
     allowed: bool
     blocked_reason: str | None = None
     pii_entities_redacted: list[str] = Field(default_factory=list)
     injection_signals: list[str] = Field(default_factory=list)
     sanitized_text: str
+
+
+class OutputSafetyAudit(BaseModel):
+    """Auditable post-inference verification of citations, dosing safety, and PII."""
+
+    passed: bool
+    citation_grounding_passed: bool
+    ungrounded_citations_removed: list[str] = Field(default_factory=list)
+    unsafe_dosage_flags: list[str] = Field(default_factory=list)
+    pii_leaks_redacted: list[str] = Field(default_factory=list)
+    grounding_overlap_score: float = 0.0
+    violations: list[str] = Field(default_factory=list)
 
 
 class RetrievalEvidence(BaseModel):
@@ -57,6 +69,7 @@ class TriageResponse(BaseModel):
     citations: list[str] = Field(default_factory=list)
     retrieval_evidence: list[RetrievalEvidence] = Field(default_factory=list)
     safety_audit: GuardrailDecision
+    output_safety_audit: OutputSafetyAudit | None = None
     execution_backend: str = "hybrid-rag-deterministic-fallback"
     retrieval_backend: str = "memory"
     latency_ms: float = 0.0

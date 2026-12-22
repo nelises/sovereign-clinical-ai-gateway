@@ -30,5 +30,8 @@ jobs:
       - name: Verify synthetic dataset generator
         run: python scripts/generate_synthetic_data.py
 
-      - name: Run unit and AI safety red-team test gate
+      - name: Run unit and AI safety test suite
         run: pytest
+
+      - name: Enforce strict OWASP red-team and clinical safety deployment gate
+        run: python scripts/run_safety_eval.py --strict
