@@ -1,1 +1,1 @@
-"""Structured observability and optional self-hosted Langfuse tracing."""
+"""Structured JSON audit logging."""

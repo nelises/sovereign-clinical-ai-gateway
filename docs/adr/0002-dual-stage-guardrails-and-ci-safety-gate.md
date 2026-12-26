@@ -1,6 +1,6 @@
 # ADR-0002: Dual-Stage Clinical AI Safety Guardrails & Automated CI Deployment Gate
 
-* **Status:** Accepted
+* **Status:** Accepted, amended by [ADR-0003](0003-abstention-and-blind-evaluation.md)
 * **Date:** 2026-12-21
 * **Owner:** Nicole Shantz
 

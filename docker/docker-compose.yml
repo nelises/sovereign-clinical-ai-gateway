@@ -1,3 +1,11 @@
+# Network design: only the gateway is reachable from the host. Postgres and vLLM sit on
+# an `internal` network, which has no route out, so Docker enforces "no data leaves" for
+# them even if application code is wrong. It also means nobody can call the model
+# directly and skip the guardrails.
+#
+# Known gap: the gateway needs a normal network to publish its port, so its own outbound
+# traffic is limited by config checks, not by Docker. Production needs an egress firewall.
+
 services:
   postgres:
     image: pgvector/pgvector:pg16
@@ -6,17 +14,14 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-clinical}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-clinical_dev_only}
       POSTGRES_DB: ${POSTGRES_DB:-clinical_rag}
-    ports:
-      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
       - pgvector_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-clinical} -d ${POSTGRES_DB:-clinical_rag}"]
-      interval: 10s
+      interval: 5s
       timeout: 5s
-      retries: 5
-    networks:
-      - sovereign_net
+      retries: 10
+    networks: [backend]
 
   gateway:
     build:
@@ -25,28 +30,29 @@ services:
     container_name: clinical-safety-gateway
     environment:
       STRICT_SOVEREIGN_MODE: "true"
-      RETRIEVAL_BACKEND: "postgres"
-      EMBEDDING_PROVIDER: "fastembed"
-      EMBEDDING_MODEL: "BAAI/bge-small-en-v1.5"
+      RETRIEVAL_BACKEND: postgres
+      EMBEDDING_PROVIDER: fastembed
       DATABASE_URL: postgresql://${POSTGRES_USER:-clinical}:${POSTGRES_PASSWORD:-clinical_dev_only}@postgres:5432/${POSTGRES_DB:-clinical_rag}
       VLLM_BASE_URL: http://vllm:8001/v1
       VLLM_MODEL: ${VLLM_MODEL:-Qwen/Qwen2.5-3B-Instruct-AWQ}
+      # Passed through only when set; an empty value would count as a key.
+      GATEWAY_API_KEY:
     ports:
-      - "127.0.0.1:8000:8000"
-    volumes:
-      - fastembed_cache:/app/.cache
+      - "127.0.0.1:${GATEWAY_PORT:-8000}:8000"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     depends_on:
       postgres:
         condition: service_healthy
-    networks:
-      - sovereign_net
+    networks: [backend, edge]
 
-  # Phase 1 GPU Serving: `docker compose -f docker/docker-compose.yml --profile gpu up -d`
-  # Tuned for 8 GiB VRAM Turing GPU (RTX 2080 Super Max-Q, sm_75: FP16 + AWQ + eager mode)
+  # Start with `make up-gpu`. Settings are tuned for 8 GiB of VRAM on a Turing GPU.
   vllm:
-    image: vllm/vllm-openai:latest
+    image: vllm/vllm-openai:v0.35.0 # Pinned: `latest` can change behaviour between runs.
     container_name: clinical-vllm
-    profiles: ["gpu"]
+    profiles: [gpu]
     command:
       - --model
       - ${VLLM_MODEL:-Qwen/Qwen2.5-3B-Instruct-AWQ}
@@ -61,11 +67,17 @@ services:
       - "0.85"
       - --max-model-len
       - "4096"
-    ports:
-      - "127.0.0.1:8001:8001"
+    environment:
+      HF_HUB_OFFLINE: "1" # Weights come from `make fetch-model`, never at runtime.
     volumes:
       - hf_cache:/root/.cache/huggingface
     ipc: host
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8001/health')"]
+      interval: 10s
+      timeout: 5s
+      start_period: 180s
+      retries: 6
     deploy:
       resources:
         reservations:
@@ -73,33 +85,13 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
-    networks:
-      - sovereign_net
-
-  # Phase 2 Observability: `docker compose -f docker/docker-compose.yml --profile observability up -d`
-  langfuse:
-    image: langfuse/langfuse:2
-    container_name: clinical-langfuse
-    profiles: ["observability"]
-    environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-clinical}:${POSTGRES_PASSWORD:-clinical_dev_only}@postgres:5432/${POSTGRES_DB:-clinical_rag}
-      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-local-dev-change-me-32-chars-min!!}
-      SALT: ${LANGFUSE_SALT:-local-dev-salt-change-me}
-      NEXTAUTH_URL: http://localhost:3000
-      TELEMETRY_ENABLED: "false"
-    ports:
-      - "127.0.0.1:3000:3000"
-    depends_on:
-      postgres:
-        condition: service_healthy
-    networks:
-      - sovereign_net
+    networks: [backend]
 
 volumes:
   pgvector_data:
-  fastembed_cache:
   hf_cache:
 
 networks:
-  sovereign_net:
-    driver: bridge
+  backend:
+    internal: true
+  edge:

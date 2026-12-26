@@ -1,6 +1,6 @@
 # ADR-0001: Sovereign Zero-Egress Architecture & 8 GiB VRAM Hardware Split
 
-* **Status:** Accepted
+* **Status:** Accepted, amended by [ADR-0003](0003-abstention-and-blind-evaluation.md)
 * **Date:** 2026-12-21
 * **Owner:** Nicole Shantz
 

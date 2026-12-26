@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import re
 from typing import Protocol
+
+logger = logging.getLogger(__name__)
 
 EMBEDDING_DIM = 384
 TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -74,7 +77,10 @@ class FastEmbedProvider:
         return self._model_name
 
     def embed(self, texts: list[str]) -> list[list[float]]:
-        return [vec.tolist() for vec in self._model.embed(texts)]
+        vectors = [vec.tolist() for vec in self._model.embed(texts)]
+        if any(len(vec) != self._dim for vec in vectors):
+            raise ValueError(f"{self._model_name} does not produce {self._dim}-d vectors")
+        return vectors
 
 
 def build_embedding_provider(
@@ -87,7 +93,9 @@ def build_embedding_provider(
     if provider in ("fastembed", "auto"):
         try:
             return FastEmbedProvider(model_name=model_name)
-        except Exception:
+        except Exception as exc:
             if provider == "fastembed":
                 raise
+            # Hash vectors carry no meaning, so say so instead of degrading quietly.
+            logger.warning("FastEmbed unavailable (%s); using hash embeddings", type(exc).__name__)
     return DeterministicHashEmbedder()

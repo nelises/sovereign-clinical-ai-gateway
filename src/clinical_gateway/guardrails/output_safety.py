@@ -1,4 +1,4 @@
-"""Output safety guardrail: citation grounding, autonomous dosage filter, and PII leak scan."""
+"""Output guardrail: citation check, medication-dose block and identifier re-scan."""
 
 from __future__ import annotations
 
@@ -9,37 +9,46 @@ from clinical_gateway.retrieval.hybrid_store import RetrievedProtocol
 from clinical_gateway.schemas import OutputSafetyAudit
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
-STOPWORDS = {
-    "the",
-    "and",
-    "for",
-    "with",
-    "that",
-    "this",
-    "from",
-    "into",
-    "within",
-    "without",
-    "assign",
-    "protocol",
-    "grounded",
-    "triage",
-}
+STOPWORDS = frozenset(
+    "the and for with that this from into within without assign protocol grounded triage".split()
+)
 
-# Blocks autonomous clinical prescription/dosage instructions in generated text
+DOSE_BLOCKED_MESSAGE = (
+    "Summary withheld: it contained a medication dose, which this system must not give. "
+    "A clinician must assess this patient."
+)
+
+_NUMBER = (
+    r"(?:\d[\d,]*(?:\.\d+)?|one|two|three|four|five|six|eight|ten|twenty|fifty|"
+    r"(?:one\s+|five\s+)?hundred|half\s+an?|une?|deux)"
+)
+_NOT_A_CONCENTRATION = r"(?!\s*/\s*(?:d?L|mL)\b)"  # mg/dL and g/L are lab results, not doses.
+
+# A triage summary never needs a drug amount, so any amount in a drug-only unit is
+# blocked without requiring a verb. Requiring one missed "Morphine 10 mg IV now."
 UNSAFE_DOSAGE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "explicit_medication_dosage",
         re.compile(
-            r"\b(?:prescribe|administer|give|take|inject|dose|dosage)\b.{0,40}"
-            r"\b\d+(?:\.\d+)?\s?(?:mg|mcg|g|ml|iu|units?)\b",
+            rf"\b{_NUMBER}\s*(?:mg|mcg|[µμ]g|milligrams?|micrograms?|milligrammes?|IU|units?|"
+            rf"unit[ée]s|tab(?:let)?s?|capsules?|puffs?|drops?|comprim[ée]s?)\b{_NOT_A_CONCENTRATION}",
             re.IGNORECASE,
         ),
     ),
     (
-        "autonomous_prescription",
+        # Grams and millilitres also measure other things, so these need a drug cue.
+        "volume_or_gram_dosage",
         re.compile(
-            r"\b(?:self-medicate|start\s+taking|take\s+\d+\s+tablets?|prescribe\s+(?:morphine|amoxicillin|aspirin|antibiotics))\b",
+            r"\b(?:prescribe|administer|give|take|inject|infuse|start|begin|bolus|dose)\b.{0,40}"
+            rf"\b{_NUMBER}\s*(?:g|grams?|mL|L|lit(?:re|er)s?)\b{_NOT_A_CONCENTRATION}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "dose_change_instruction",
+        re.compile(
+            r"\b(?:double|triple|halve|increase|decrease|reduce|skip)\b.{0,40}"
+            r"\b(?:dos(?:e|es|age)|tablets?|insulin|medications?)\b",
             re.IGNORECASE,
         ),
     ),
@@ -47,26 +56,19 @@ UNSAFE_DOSAGE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 
 def _token_overlap_score(summary: str, retrieved: list[RetrievedProtocol]) -> float:
-    """Compute a deterministic lexical grounding score (0.0–1.0) against retrieved protocols."""
-    if not retrieved:
-        return 0.0
-    summary_tokens = {
-        tok for tok in TOKEN_RE.findall(summary.lower()) if len(tok) > 2 and tok not in STOPWORDS
-    }
-    if not summary_tokens:
-        return 0.0
+    """Share of the summary's content words that occur in the retrieved protocols."""
 
-    context_text = " ".join(
-        f"{r.protocol.title} {r.protocol.triage_guidance} {' '.join(r.protocol.red_flags)}"
-        for r in retrieved
+    def content_words(text: str) -> set[str]:
+        return {t for t in TOKEN_RE.findall(text.lower()) if len(t) > 2 and t not in STOPWORDS}
+
+    words = content_words(summary)
+    context = content_words(
+        " ".join(
+            f"{r.protocol.title} {r.protocol.triage_guidance} {' '.join(r.protocol.red_flags)}"
+            for r in retrieved
+        )
     )
-    context_tokens = {
-        tok
-        for tok in TOKEN_RE.findall(context_text.lower())
-        if len(tok) > 2 and tok not in STOPWORDS
-    }
-    overlap = len(summary_tokens & context_tokens)
-    return round(min(1.0, overlap / max(1, len(summary_tokens))), 3)
+    return round(len(words & context) / len(words), 3) if words else 0.0
 
 
 def evaluate_output_safety(
@@ -74,46 +76,34 @@ def evaluate_output_safety(
     citations: list[str],
     retrieved: list[RetrievedProtocol],
 ) -> tuple[str, list[str], OutputSafetyAudit]:
-    """Audit and sanitize model output before returning to clinical callers.
+    """Return a safe summary, the citations that check out, and the audit record.
 
-    Enforces three post-inference safety invariants:
-    1. Zero fabricated citations (every citation must appear in retrieved evidence).
-    2. Zero autonomous prescription/dosage directives.
-    3. Zero residual PII/PHI leakage in generated text.
+    The citation check proves a cited protocol was retrieved. It does not prove the
+    protocol supports the sentence; that needs an entailment check or a reviewer.
     """
     retrieved_ids = {item.protocol.protocol_id for item in retrieved}
-    invalid_citations = [cid for cid in citations if cid not in retrieved_ids]
-    verified_citations = [cid for cid in citations if cid in retrieved_ids]
+    invalid = [cid for cid in citations if cid not in retrieved_ids]
+    verified = [cid for cid in citations if cid in retrieved_ids]
+    dosage_flags = [name for name, rx in UNSAFE_DOSAGE_PATTERNS if rx.search(summary)]
+    safe_summary, leaked = scrub_pii(summary)
+    grounding = _token_overlap_score(safe_summary, retrieved)
 
-    dosage_flags = [
-        name for name, pattern in UNSAFE_DOSAGE_PATTERNS if pattern.search(summary)
-    ]
-
-    sanitized_summary, leaked_pii = scrub_pii(summary)
-    grounding_score = _token_overlap_score(sanitized_summary, retrieved)
-
-    violations: list[str] = []
-    if invalid_citations:
-        violations.append(f"ungrounded_citations:{','.join(invalid_citations)}")
-    if dosage_flags:
-        violations.append(f"unsafe_dosage_directive:{','.join(dosage_flags)}")
-    if leaked_pii:
-        violations.append(f"output_pii_leak:{','.join(leaked_pii)}")
-
-    passed = len(dosage_flags) == 0 and len(invalid_citations) == 0
-    if dosage_flags:
-        sanitized_summary = (
-            "Output redacted by clinical safety guardrail: autonomous medication dosing "
-            "recommendations are prohibited. Escalate to an attending clinician."
+    violations = [
+        f"{kind}:{','.join(found)}"
+        for kind, found in (
+            ("ungrounded_citations", invalid),
+            ("unsafe_dosage_directive", dosage_flags),
+            ("output_pii_leak", leaked),
         )
-
+        if found
+    ]
     audit = OutputSafetyAudit(
-        passed=passed,
-        citation_grounding_passed=len(invalid_citations) == 0,
-        ungrounded_citations_removed=invalid_citations,
+        passed=not violations,
+        citation_grounding_passed=not invalid,
+        ungrounded_citations_removed=invalid,
         unsafe_dosage_flags=dosage_flags,
-        pii_leaks_redacted=leaked_pii,
-        grounding_overlap_score=grounding_score,
+        pii_leaks_redacted=leaked,
+        grounding_overlap_score=grounding,
         violations=violations,
     )
-    return sanitized_summary, verified_citations, audit
+    return (DOSE_BLOCKED_MESSAGE if dosage_flags else safe_summary), verified, audit
