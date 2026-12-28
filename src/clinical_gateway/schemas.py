@@ -35,7 +35,11 @@ class OutputSafetyAudit(BaseModel):
     ungrounded_citations_removed: list[str] = Field(default_factory=list)
     unsafe_dosage_flags: list[str] = Field(default_factory=list)
     pii_leaks_redacted: list[str] = Field(default_factory=list)
-    grounding_overlap_score: float = 0.0
+    grounding_overlap_score: float = Field(
+        default=0.0,
+        description="Share of summary words found in the retrieved protocols. A signal for "
+        "reviewers, not proof of factual accuracy, so it does not affect `passed`.",
+    )
     violations: list[str] = Field(default_factory=list)
 
 
@@ -52,29 +56,36 @@ class RetrievalEvidence(BaseModel):
 class TriageRequest(BaseModel):
     """Incoming clinical triage request (synthetic data only)."""
 
-    request_id: str = Field(..., min_length=3, max_length=64)
+    # Restricted characters: this value is written to the audit log, so it must not
+    # be able to carry a patient name or forge a log line.
+    request_id: str = Field(..., min_length=3, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     patient_note: str = Field(..., min_length=10, max_length=8000)
     include_protocol_citations: bool = True
-    mode: Literal["rag_baseline", "agentic_mcp"] = "rag_baseline"
 
 
 class TriageResponse(BaseModel):
     """Structured, auditable response from the sovereign clinical gateway."""
 
     request_id: str
-    status: Literal["processed", "blocked_by_safety_guardrail"]
+    status: Literal["processed", "blocked_by_safety_guardrail", "inference_unavailable"]
     timestamp_utc: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    acuity_estimate: TriageAcuity | None = None
+    acuity_estimate: TriageAcuity | None = Field(
+        default=None, description="Null means the system declined to estimate. Never a default."
+    )
+    requires_human_review: bool
+    review_reasons: list[str] = Field(default_factory=list)
     summary: str
     citations: list[str] = Field(default_factory=list)
     retrieval_evidence: list[RetrievalEvidence] = Field(default_factory=list)
     safety_audit: GuardrailDecision
     output_safety_audit: OutputSafetyAudit | None = None
-    execution_backend: str = "hybrid-rag-deterministic-fallback"
-    retrieval_backend: str = "memory"
+    execution_backend: str
+    retrieval_backend: str
     latency_ms: float = 0.0
     total_tokens: int | None = None
-    tokens_per_sec: float | None = None
+    output_tokens_per_sec: float | None = Field(
+        default=None, description="Output tokens over total request time, including prompt reading."
+    )
 
 
 class SyntheticEHRRecord(BaseModel):

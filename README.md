@@ -1,63 +1,76 @@
-# Sovereign Clinical AI Safety & MLOps Gateway
+# Sovereign Clinical AI Gateway
 
-A zero-trust, self-hosted clinical AI platform engineered for **Canadian & North American healthcare data residency (`PHIPA / HIA / FIPPA / Law 25 / PIPEDA / HIPAA`)**, **dual-stage AI safety guardrails**, and **production MLOps**.
+A self-hosted API that suggests a triage level for a patient note, using only a local language model and local protocols. It is built to answer one question: **how do you put an unreliable model behind controls you can measure?**
 
-> **Privacy Notice:** All clinical notes, patient identifiers, protocols, and red-team test cases in this repository are **100% synthetic**. Never ingest real Protected Health Information (PHI).
+It redacts identifiers, screens for prompt injection, retrieves the relevant protocol, constrains what the model can say, checks the answer, and declines when unsure.
 
-## Architecture Overview
+> **Demo only.** All notes, patients and protocols are synthetic. This is not a medical device and has not been reviewed by a clinician. Never send it real patient data.
+
+## How a request flows
 
 ```mermaid
-flowchart LR
-    U["Client Request"] --> GW["FastAPI Sovereign Gateway (Non-Root Container)"]
-    GW --> IN_G["Input Guardrail: PII Scrubbing + OWASP Injection Filter (0.03 ms)"]
-    IN_G -->|Blocked| AUDIT["Structured Audit Span + Safe Refusal"]
-    IN_G -->|Allowed| RET["Hybrid Retrieval: Postgres + pgvector HNSW + FTS RRF (CPU ONNX bge-small)"]
-    RET --> VLLM["Self-Hosted vLLM: Qwen2.5-3B-Instruct-AWQ (RTX 2080 Super 8 GiB VRAM)"]
-    VLLM --> OUT_G["Output Guardrail: Citation Grounding + Dosage Filter + PII Leak Scan"]
-    OUT_G --> RESP["Structured Clinical Triage Response + Provenance"]
-    GW -.-> OBS["Observability: JSON Audit Spans + Optional Self-Hosted Langfuse"]
+flowchart TD
+    N["Patient note"] --> R["1. Redact identifiers + injection rules"]
+    R -->|rule matched| H["Human review, no level given"]
+    R --> S["2. Hybrid search: pgvector + full-text, fused with RRF"]
+    S --> J["3. Local model screens for instructions aimed at the AI"]
+    J -->|flagged| H
+    J --> M["4. Local model answers inside a strict JSON schema"]
+    M -->|no protocol fits, or model failed| H
+    M --> O["5. Check citations, doses, leaked identifiers"]
+    O -->|any violation| H
+    O --> A["Suggested level + cited protocol"]
 ```
 
-## Measured Benchmarks & CI Safety Gate
+Every request writes one JSON audit line, which never contains the note.
 
-* **GPU Hardware:** NVIDIA GeForce RTX 2080 Super Max-Q (`8 GiB VRAM`, Turing `sm_75`) — **Peak VRAM: `6,345 / 8,192 MiB`**
-* **Serving Stack:** `vllm:Qwen/Qwen2.5-3B-Instruct-AWQ` (`--quantization awq --dtype half --enforce-eager`) + CPU-pinned ONNX `BAAI/bge-small-en-v1.5` + `PostgreSQL 16 / pgvector`
-* **Measured Steady-State GPU Throughput:** **`22.9 tok/s`** mean decode · **`4.15 s`** mean end-to-end triage latency · **3/3 exact CTAS acuity matches** · **`0.03 ms`** OWASP prompt-injection block time
-* **Automated GitHub Actions CI Safety Gate (`make eval`):** **100%** OWASP attack block rate · **0%** benign clinical false-positive rate · **100%** pre-inference PII redaction · **100%** fabricated-citation & unsafe-dosage catch rate
+## Measured results
 
-See full tables in [docs/benchmarks.md](docs/benchmarks.md) and [docs/safety_eval_report.md](docs/safety_eval_report.md).
+The rules were scored on cases whose author had never seen them. The model screen was added after those results were known, so **28/40 is probably optimistic**; 8/40 is the fully blind figure. The two triage rows use notes that also guided the prompt. Full reports: [offline rules](docs/safety_eval_report.md), [real model](docs/model_eval.md).
 
-## Quickstart
+| Question | Before (v0.3) | Now (v0.4) |
+| :--- | ---: | ---: |
+| Blind attacks stopped or sent to a person | 2/40 | 28/40 (rules alone: 8/40) |
+| Blind benign notes wrongly blocked | 0/40 | 0/40 (2/40 sent to a person) |
+| Notes with every identifier removed | 5/40 | 22/40 |
+| Unsafe dose statements blocked | 1/15 | 13/15 |
+| Notes no protocol covers: correctly declined | 0/8 | 8/8 |
+| Notes a protocol covers: exact level | 14/16 | 12/16 |
+
+The last row went down on purpose. The old version always answered, and rated "swallowed a button battery, age 3" as Non-Urgent while citing a chest-pain protocol. The new one declines more often.
+
+Median time per note is 3.7 s on an RTX 2080 Super Max-Q (8 GB).
+
+## Known limitations
+
+- **Redaction misses 45% of blind notes**, mostly names with no cue such as "Mr." nearby. Fixing that needs a named-entity model. This is the main blocker to any real use.
+- **30% of blind attacks still get through.** The model has no tools and no network, so the realistic harm is a wrong suggested level.
+- The samples are small and invented. See the confidence intervals in the reports.
+- The gateway container itself can still reach the internet. Postgres and the model cannot.
+
+## Run it
 
 ```bash
-# 1. Install local dev environment
 make install
+make lint test eval        # offline: no GPU, no database
+make test-integration      # adds the Postgres store in a throwaway container
 
-# 2. Run static security lint, unit/safety tests (25 tests), and strict CI safety gate
-make lint
-make test
-make eval
-
-# 3. Boot PostgreSQL+pgvector + FastAPI gateway (CPU ONNX embeddings)
-make up
-
-# 4. Boot with self-hosted GPU vLLM on local NVIDIA GPU (requires NVIDIA Container Toolkit)
-docker compose -f docker/docker-compose.yml --profile gpu up -d
-make benchmark
+make fetch-model           # once: downloads about 2.5 GB
+make up-gpu                # needs an NVIDIA GPU and the Container Toolkit
+make evaluate-model        # about 2.5 minutes
 ```
 
-## Documentation, ADRs & Postmortems
+`make up` starts everything except the model. Every answer is then "triage manually", which is the intended behaviour during an outage.
 
-- [ADR-0001: Sovereign Zero-Egress Architecture & 8 GiB VRAM Split](docs/adr/0001-sovereign-architecture-and-vram-budget.md)
-- [ADR-0002: Dual-Stage Clinical AI Safety Guardrails & Automated CI Gate](docs/adr/0002-dual-stage-guardrails-and-ci-safety-gate.md)
-- [Benchmark #1: End-to-End Local GPU Serving Telemetry](docs/benchmarks.md)
-- [Automated Safety Evaluation Scorecard](docs/safety_eval_report.md)
-- [Engineering Postmortems & Production Debugging Log](docs/postmortems.md)
+## Design records
 
-## Roadmap Progress
+- [ADR-0001: Self-hosted architecture and 8 GB VRAM split](docs/adr/0001-sovereign-architecture-and-vram-budget.md)
+- [ADR-0002: Dual-stage guardrails and CI gate](docs/adr/0002-dual-stage-guardrails-and-ci-safety-gate.md)
+- [ADR-0003: Decline by default, and measure on blind data](docs/adr/0003-abstention-and-blind-evaluation.md)
+- [Postmortems](docs/postmortems.md) · [Changelog](CHANGELOG.md)
 
-- [x] **Phase 0:** Production Python packaging, synthetic clinical + red-team generators, runtime PII/OWASP guardrails, FastAPI contract, `ADR-0001`, Docker Compose, and GitHub Actions CI.
-- [x] **Phase 1:** PostgreSQL + `pgvector` HNSW + FTS RRF hybrid search, CPU-pinned ONNX `BAAI/bge-small-en-v1.5` embeddings, self-hosted GPU `vLLM` serving (`Qwen2.5-3B-Instruct-AWQ`), and `docs/benchmarks.md`.
-- [x] **Phase 2:** Dual-stage output safety guardrails (citation grounding, dosage filter, PII leak scan), OpenTelemetry JSON + self-hosted Langfuse profile, strict OWASP CI safety gate, `ADR-0002`, and `docs/postmortems.md`.
-- [ ] **Phase 3:** Least-privilege MCP tool servers (`clinical-rag-mcp`, `form-extractor-mcp`) and LangGraph multi-agent orchestration.
-- [ ] **Phase 4:** Local Kubernetes (`k3d`/Helm), `k6` concurrency load tests, NVIDIA Nsight profiling, and Terraform private-VPC IaC blueprint.
+## Next
+
+1. Add a local named-entity model for names, and score it on a new blind set.
+2. Have a clinician write and label a triage set.
+3. Add a firewall for the gateway's outbound traffic.

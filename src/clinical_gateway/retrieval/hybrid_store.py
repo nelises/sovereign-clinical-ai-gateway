@@ -6,6 +6,10 @@ import math
 import re
 from dataclasses import dataclass
 
+import psycopg
+from pgvector.psycopg import register_vector
+from psycopg.types.json import Jsonb
+
 from clinical_gateway.retrieval.embeddings import EMBEDDING_DIM, EmbeddingProvider
 from clinical_gateway.schemas import ClinicalProtocolDoc
 
@@ -119,25 +123,21 @@ class InMemoryHybridStore:
 
 
 class PostgresHybridStore:
-    """Production PostgreSQL + pgvector hybrid store (HNSW cosine + tsvector GIN + RRF)."""
+    """PostgreSQL store: pgvector cosine search plus full-text search, fused with RRF."""
 
     def __init__(self, database_url: str, embedder: EmbeddingProvider) -> None:
         self._database_url = database_url
         self._embedder = embedder
 
-    def _connect(self):
-        import psycopg
-        from pgvector.psycopg import register_vector
-
-        conn = psycopg.connect(self._database_url)
-        conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-        conn.commit()
+    def _connect(self) -> psycopg.Connection:
+        conn = psycopg.connect(self._database_url, connect_timeout=5)
         register_vector(conn)
         return conn
 
     def initialize_schema(self) -> None:
-        """Create pgvector extension, clinical_protocols table, and hybrid indexes."""
-        with self._connect() as conn:
+        """Create the extension, table and indexes. Runs at startup, never per query."""
+        with psycopg.connect(self._database_url, connect_timeout=5) as conn:
+            conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
             conn.execute(
                 f"""
                 CREATE TABLE IF NOT EXISTS clinical_protocols (
@@ -156,104 +156,95 @@ class PostgresHybridStore:
                 """
             )
             conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_protocols_tsv
-                ON clinical_protocols USING GIN (search_tsv)
-                """
+                "CREATE INDEX IF NOT EXISTS idx_protocols_tsv "
+                "ON clinical_protocols USING GIN (search_tsv)"
             )
+            # With a handful of rows Postgres scans the table and ignores this index.
+            # It is here so behaviour does not change as the protocol library grows.
             conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_protocols_embedding_hnsw
-                ON clinical_protocols USING hnsw (embedding vector_cosine_ops)
-                """
+                "CREATE INDEX IF NOT EXISTS idx_protocols_embedding_hnsw "
+                "ON clinical_protocols USING hnsw (embedding vector_cosine_ops)"
             )
-            conn.commit()
 
     def upsert_protocols(self, protocols: list[ClinicalProtocolDoc]) -> int:
-        """Embed and upsert synthetic clinical protocols into PostgreSQL."""
-        import json
-
+        """Embed and insert protocols, replacing any with the same ID."""
         self.initialize_schema()
         texts = [protocol_to_index_text(p) for p in protocols]
         vectors = self._embedder.embed(texts)
-
-        with self._connect() as conn:
-            for doc, text, vec in zip(protocols, texts, vectors, strict=True):
-                conn.execute(
-                    """
-                    INSERT INTO clinical_protocols (
-                        protocol_id, title, department, red_flags,
-                        triage_guidance, contraindications, search_text, embedding
-                    ) VALUES (%s, %s, %s, %s::jsonb, %s, %s::jsonb, %s, %s)
-                    ON CONFLICT (protocol_id) DO UPDATE SET
-                        title = EXCLUDED.title,
-                        department = EXCLUDED.department,
-                        red_flags = EXCLUDED.red_flags,
-                        triage_guidance = EXCLUDED.triage_guidance,
-                        contraindications = EXCLUDED.contraindications,
-                        search_text = EXCLUDED.search_text,
-                        embedding = EXCLUDED.embedding
-                    """,
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO clinical_protocols (
+                    protocol_id, title, department, red_flags,
+                    triage_guidance, contraindications, search_text, embedding
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (protocol_id) DO UPDATE SET
+                    title = EXCLUDED.title,
+                    department = EXCLUDED.department,
+                    red_flags = EXCLUDED.red_flags,
+                    triage_guidance = EXCLUDED.triage_guidance,
+                    contraindications = EXCLUDED.contraindications,
+                    search_text = EXCLUDED.search_text,
+                    embedding = EXCLUDED.embedding
+                """,
+                [
                     (
                         doc.protocol_id,
                         doc.title,
                         doc.department,
-                        json.dumps(doc.red_flags),
+                        Jsonb(doc.red_flags),
                         doc.triage_guidance,
-                        json.dumps(doc.contraindications),
+                        Jsonb(doc.contraindications),
                         text,
                         vec,
-                    ),
-                )
-            conn.commit()
+                    )
+                    for doc, text, vec in zip(protocols, texts, vectors, strict=True)
+                ],
+            )
         return len(protocols)
 
     def hybrid_search(self, query: str, *, top_k: int = 3) -> list[RetrievedProtocol]:
-        """Run dense pgvector search + PostgreSQL full-text search and fuse with RRF."""
+        """Rank by meaning and by shared words, then fuse the two rankings."""
         q_vec = self._embedder.embed([query])[0]
         candidate_k = max(top_k * 3, 10)
+        columns = "protocol_id, title, department, red_flags, triage_guidance, contraindications"
 
         with self._connect() as conn:
             dense_rows = conn.execute(
-                """
-                SELECT protocol_id, title, department, red_flags,
-                       triage_guidance, contraindications
-                FROM clinical_protocols
-                ORDER BY embedding <=> %s::vector
-                LIMIT %s
-                """,
+                f"SELECT {columns} FROM clinical_protocols "  # noqa: S608 - constant columns
+                "ORDER BY embedding <=> %s::vector LIMIT %s",
                 (q_vec, candidate_k),
             ).fetchall()
 
+            # The words are joined with OR. websearch_to_tsquery joins them with AND, so
+            # a whole patient note only matched a protocol containing every word of it,
+            # and this half of the search returned nothing for most real notes.
             lexical_rows = conn.execute(
-                """
-                SELECT protocol_id, title, department, red_flags,
-                       triage_guidance, contraindications
-                FROM clinical_protocols
-                WHERE search_tsv @@ websearch_to_tsquery('english', %s)
-                ORDER BY ts_rank_cd(search_tsv, websearch_to_tsquery('english', %s)) DESC
+                f"""
+                WITH q AS (
+                    SELECT string_agg(quote_literal(lexeme), ' | ')::tsquery AS terms
+                    FROM unnest(to_tsvector('english', %s))
+                )
+                SELECT {columns} FROM clinical_protocols, q
+                WHERE search_tsv @@ q.terms
+                ORDER BY ts_rank_cd(search_tsv, q.terms) DESC, protocol_id
                 LIMIT %s
-                """,
-                (query, query, candidate_k),
+                """,  # noqa: S608 - constant columns, values are bound parameters
+                (query, candidate_k),
             ).fetchall()
 
-        docs_by_id: dict[str, ClinicalProtocolDoc] = {}
-        for row in (*dense_rows, *lexical_rows):
-            pid = row[0]
-            if pid not in docs_by_id:
-                docs_by_id[pid] = ClinicalProtocolDoc(
-                    protocol_id=row[0],
-                    title=row[1],
-                    department=row[2],
-                    red_flags=list(row[3]),
-                    triage_guidance=row[4],
-                    contraindications=list(row[5]),
-                )
-
-        dense_ids = [row[0] for row in dense_rows]
-        lexical_ids = [row[0] for row in lexical_rows]
-        fused = reciprocal_rank_fusion(dense_ids, lexical_ids)[:top_k]
-
+        docs_by_id = {
+            row[0]: ClinicalProtocolDoc(
+                protocol_id=row[0],
+                title=row[1],
+                department=row[2],
+                red_flags=row[3],
+                triage_guidance=row[4],
+                contraindications=row[5],
+            )
+            for row in (*dense_rows, *lexical_rows)
+        }
+        fused = reciprocal_rank_fusion([r[0] for r in dense_rows], [r[0] for r in lexical_rows])
         return [
             RetrievedProtocol(
                 protocol=docs_by_id[doc_id],
@@ -261,6 +252,5 @@ class PostgresHybridStore:
                 dense_rank=d_rank,
                 lexical_rank=l_rank,
             )
-            for doc_id, score, d_rank, l_rank in fused
-            if doc_id in docs_by_id
+            for doc_id, score, d_rank, l_rank in fused[:top_k]
         ]

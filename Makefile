@@ -1,42 +1,54 @@
-.PHONY: install lint format test eval benchmark synth-data ingest run up down
+.PHONY: install lint format test test-integration eval evaluate-model synth-data run fetch-model up up-gpu down
 
-PYTHON := .venv/bin/python
-PIP := .venv/bin/pip
-PYTEST := .venv/bin/pytest
-RUFF := .venv/bin/ruff
-UVICORN := .venv/bin/uvicorn
+BIN := .venv/bin
+COMPOSE := docker compose -f docker/docker-compose.yml
+TEST_DB := postgresql://clinical:test@127.0.0.1:5543/clinical_rag
 
 install:
 	python3 -m venv .venv
-	$(PIP) install --upgrade pip
-	$(PIP) install -e ".[dev]"
+	$(BIN)/pip install --upgrade pip
+	$(BIN)/pip install -e ".[dev]"
 
 lint:
-	$(RUFF) check src tests scripts
+	$(BIN)/ruff check src tests scripts
+	$(BIN)/ruff format --check src tests scripts
 
 format:
-	$(RUFF) format src tests scripts
+	$(BIN)/ruff format src tests scripts
 
 test:
-	$(PYTEST)
+	$(BIN)/pytest
+
+# Same tests plus the Postgres store, in a throwaway database.
+test-integration:
+	docker run -d --rm --name clinical-test-pg -p 127.0.0.1:5543:5432 -e POSTGRES_USER=clinical \
+	  -e POSTGRES_PASSWORD=test -e POSTGRES_DB=clinical_rag pgvector/pgvector:pg16 >/dev/null
+	until docker exec clinical-test-pg pg_isready -h 127.0.0.1 -U clinical >/dev/null 2>&1; do sleep 1; done
+	TEST_DATABASE_URL=$(TEST_DB) $(BIN)/pytest; status=$$?; docker stop clinical-test-pg >/dev/null; exit $$status
 
 eval:
-	$(PYTHON) scripts/run_safety_eval.py --strict
+	$(BIN)/python scripts/run_safety_eval.py
 
-benchmark:
-	$(PYTHON) scripts/benchmark_vllm.py
+# Needs `make up-gpu`.
+evaluate-model:
+	$(BIN)/python scripts/evaluate_model.py
 
 synth-data:
-	$(PYTHON) scripts/generate_synthetic_data.py
-
-ingest:
-	$(PYTHON) scripts/ingest_protocols.py
+	$(BIN)/python scripts/generate_synthetic_data.py
 
 run:
-	$(UVICORN) clinical_gateway.api.main:app --reload --host 0.0.0.0 --port 8000
+	RETRIEVAL_BACKEND=memory $(BIN)/uvicorn clinical_gateway.api.main:app --reload --port 8000
+
+# One-time download. The serving network has no internet access by design.
+fetch-model:
+	docker run --rm -v docker_hf_cache:/root/.cache/huggingface --entrypoint hf \
+	  vllm/vllm-openai:v0.35.0 download Qwen/Qwen2.5-3B-Instruct-AWQ
 
 up:
-	docker compose -f docker/docker-compose.yml up --build -d
+	$(COMPOSE) up --build -d --wait
+
+up-gpu:
+	$(COMPOSE) --profile gpu up --build -d --wait
 
 down:
-	docker compose -f docker/docker-compose.yml down
+	$(COMPOSE) --profile gpu down
